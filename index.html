@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Radar B3 · Painel pessoal · v4</title>
+<title>Radar B3 · Painel pessoal · v4.2</title>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <!-- v2: Chart.js e SheetJS não bloqueiam mais a abertura — carregam sob demanda (window.RB.loadScript) -->
 <link rel="preconnect" href="https://brapi.dev">
@@ -1050,7 +1050,11 @@ html,body{background:var(--b-bg)}
     <p class="hint" id="importDataStatus" style="margin-top:8px"></p>
     <label style="margin-top:16px">Trocar PIN (criptografia AES-256, obrigatória)</label>
     <div class="row">
-      <div><input type="password" id="cPin" inputmode="numeric" placeholder="novo PIN, 4+ dígitos"></div>
+      <div><input type="password" id="cPinOld" inputmode="numeric" placeholder="PIN atual" autocomplete="off"></div>
+      <div><input type="password" id="cPin" inputmode="numeric" placeholder="novo PIN, 4+ dígitos" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <div><input type="password" id="cPin2" inputmode="numeric" placeholder="repita o novo PIN" autocomplete="off"></div>
       <div><button class="btn" id="btnPinOn" style="width:100%">Trocar PIN</button></div>
     </div>
     <p class="hint" id="pinStatus"></p>
@@ -1318,24 +1322,62 @@ html,body{background:var(--b-bg)}
     const S=window.SH_STATE||{};
     return (S.compra&&S.compra.tok)||(S.venda&&S.venda.tok)||'';
   }
+  // v4.2: papéis de teste da brapi respondem sem token e não consomem a cota
+  const SANDBOX=new Set(['PETR4','VALE3','ITUB4','MGLU3']);
+  const tokFor=(sym,tok)=>SANDBOX.has(sym)?'':tok;
+  // v4.2: disjuntor do HTTP 429 — no 1º "limite atingido", para de chamar a brapi até a hora de liberar
+  // (antes cada ativo da lista batia de novo no limite, e cada recusa ainda podia contar na cota)
+  const LIM_KEY='rb_limit_until', LIM_DEF_MS=60*60*1000;
+  let limitUntil=0;
+  try{limitUntil=+localStorage.getItem(LIM_KEY)||0}catch(e){}
+  const quota={remaining:null,limit:null,at:0};
+  function readQuota(r){
+    try{
+      const rem=r.headers.get('RateLimit-Remaining'),lim=r.headers.get('RateLimit-Limit');
+      if(rem!=null&&rem!==''){quota.remaining=+rem;quota.limit=lim!=null?+lim:null;quota.at=Date.now()}
+    }catch(e){}
+  }
+  function limited(){return Date.now()<limitUntil}
+  function limitMsg(){
+    return 'HTTP 429 — nova tentativa a partir de '
+      +new Date(limitUntil).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+  }
+  function hit429(r){
+    let ms=LIM_DEF_MS;
+    try{
+      const ra=parseInt(r.headers.get('Retry-After'),10);
+      if(ra>0)ms=Math.min(ra*1000,24*3600*1000);
+    }catch(e){}
+    limitUntil=Date.now()+ms;
+    try{localStorage.setItem(LIM_KEY,String(limitUntil))}catch(e){}
+    return err('LIMIT',limitMsg());
+  }
+  function guard(){if(limited())throw err('LIMIT',limitMsg())}
   async function history(sym,tok,minBars){
-    tok=tokenOr(tok);
-    if(!tok)throw err('NOTOKEN','Configure seu token brapi.dev nas Configurações.');
+    tok=tokFor(sym,tokenOr(tok));
+    if(!tok&&!SANDBOX.has(sym))throw err('NOTOKEN','Configure seu token brapi.dev nas Configurações.');
     const c=qCache[sym];
     if(c&&c.full&&Date.now()-c.t<TTL_Q)return c.q;
+    if(!SANDBOX.has(sym))guard();
     if(qFlight[sym])return qFlight[sym];
     const p=enqueue(async()=>{
-      let last=null,best=null,net=false;
-      for(const rg of rangeOrder()){
-        const url='https://brapi.dev/api/quote/'+encodeURIComponent(sym)+'?range='+rg+'&interval=1d&fundamental=true&token='+encodeURIComponent(tok);
+      if(!SANDBOX.has(sym))guard(); // o disjuntor pode ter armado enquanto esta chamada esperava na fila
+      let last=null,best=null,net=false,n403=0;
+      const order=rangeOrder();
+      for(const rg of order){
+        const url='https://brapi.dev/api/quote/'+encodeURIComponent(sym)+'?range='+rg+'&interval=1d&fundamental=true'+(tok?'&token='+encodeURIComponent(tok):'');
         let r=null;
         for(let tent=0;tent<2&&!r;tent++){
           try{r=await fetchT(url,15000)}
           catch(e){net=true;last=e;await new Promise(res=>setTimeout(res,600))}
         }
         if(!r)break;
-        if(r.status===401||r.status===403)throw err('AUTH','HTTP '+r.status);
-        if(r.status===429){last=err('HTTP','HTTP 429 (limite do plano)');break}
+        readQuota(r);
+        if(r.status===401)throw err('AUTH','HTTP 401');
+        // 403 = "o plano não libera o recurso" (ex.: range 1y no grátis) — tenta o período menor
+        if(r.status===403){n403++;last=err('AUTH','HTTP 403');continue}
+        if(r.status===429)throw hit429(r);
+        if(r.status===404){last=err('NOTFOUND','código não encontrado');break}
         if(!r.ok){last=err('HTTP','HTTP '+r.status);continue}
         const js=await bodyT(r,15000);
         const q=js.results&&(js.results.find(x=>x.symbol===sym)||js.results[0]);
@@ -1345,6 +1387,7 @@ html,body{background:var(--b-bg)}
         last=err('NOHIST','resposta sem histórico suficiente');
       }
       if(best){qCache[sym]={q:best,t:Date.now(),full:true};return best}
+      if(n403&&n403===order.length)throw err('AUTH','HTTP 403');
       if(net&&last&&/failed to fetch|networkerror|load failed|abort/i.test(String(last.message)))throw err('NET','falha de rede');
       throw last||err('HTTP','falha na consulta');
     }).finally(()=>{delete qFlight[sym]});
@@ -1352,13 +1395,20 @@ html,body{background:var(--b-bg)}
   }
   // cotação simples (sem histórico) — reaproveita o histórico já baixado, se houver
   async function quote(sym,tok){
-    tok=tokenOr(tok);
+    tok=tokFor(sym,tokenOr(tok));
     const c=qCache[sym];
     if(c&&Date.now()-c.t<TTL_Q)return c.q;
+    if(!SANDBOX.has(sym))guard();
+    // se o histórico do mesmo papel já está a caminho (aba Compra), aproveita em vez de gastar outra chamada
+    if(qFlight[sym])return qFlight[sym];
     const k='q:'+sym;
     if(qFlight[k])return qFlight[k];
     const p=enqueue(async()=>{
+      if(!SANDBOX.has(sym))guard();
       const r=await fetchT('https://brapi.dev/api/quote/'+encodeURIComponent(sym)+(tok?'?token='+encodeURIComponent(tok):''),9000);
+      readQuota(r);
+      if(r.status===429)throw hit429(r);
+      if(r.status===401||r.status===403)throw err('AUTH','HTTP '+r.status);
       if(r.status===404)throw err('NOTFOUND','código não encontrado');
       if(!r.ok)throw err('HTTP','HTTP '+r.status);
       const js=await bodyT(r,9000);
@@ -1395,8 +1445,33 @@ html,body{background:var(--b-bg)}
     chart:'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js',
     xlsx:'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'
   };
-  window.RB={history,quote,json,loadScript,LIB,fetchT,tokenOr,
+  // v4.2: autocomplete de tickers — 3+ letras, resultado guardado na sessão e nada enquanto o disjuntor estiver armado
+  // (antes cada pausa na digitação gastava uma requisição da cota)
+  const acCache={};
+  async function available(q,tok){
+    q=String(q||'').trim().toUpperCase();
+    if(q.length<3)return [];
+    if(acCache[q])return acCache[q];
+    const pre=Object.keys(acCache).filter(k=>q.startsWith(k)).sort((a,b)=>b.length-a.length)[0];
+    if(pre&&acCache[pre].length<12)return acCache[q]=acCache[pre].filter(s=>s.startsWith(q)); // busca mais longa = filtra a anterior
+    tok=tokenOr(tok);
+    if(!tok||limited())return [];
+    try{
+      const r=await fetchT('https://brapi.dev/api/available?search='+encodeURIComponent(q)+'&token='+encodeURIComponent(tok),8000);
+      readQuota(r);
+      if(r.status===429){hit429(r);return []}
+      if(!r.ok)return [];
+      const j=await bodyT(r,8000);
+      return acCache[q]=(j.stocks||[]).filter(s=>typeof s==='string');
+    }catch(e){return []}
+  }
+  window.RB={history,quote,json,loadScript,LIB,fetchT,tokenOr,available,limited,limitMsg,quota,
     clear(){for(const k in qCache)delete qCache[k]}};
+  // v4.2: escape de HTML para textos que vêm de fora (manchetes, agenda importada, nomes da brapi)
+  window.rbEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  window.rbUrl=u=>/^https?:\/\//i.test(String(u||''))?String(u):'#';
+  // v4.2: data local (antes era UTC — depois das 21h em Brasília o painel já achava que era o dia seguinte)
+  window.rbHoje=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
   // Chart.js começa a baixar em segundo plano enquanto você digita o PIN (não bloqueia a tela)
   const idle=window.requestIdleCallback||(f=>setTimeout(f,1200));
   idle(()=>loadScript(LIB.chart).catch(()=>{}));
@@ -1422,6 +1497,29 @@ window.shPersist=async function(){
   const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},SH_KEY,shEnc.encode(JSON.stringify(window.SH_STATE)));
   localStorage.setItem(SH_VKEY,JSON.stringify({i:shB64(iv),d:shB64(ct)}));
   if(typeof gSyncNow==='function')gSyncNow(); // não bloqueia o salvamento local
+};
+// v4.2: troca de PIN de verdade — novo salt, nova chave e regrava o cofre unificado (u_vault/u_salt).
+// Antes o botão gravava só a aba Venda numa chave antiga (radar_enc) e o PIN de abertura continuava o mesmo.
+window.shChangePin=async function(oldPin,newPin){
+  if(!SH_KEY||!window.SH_STATE)throw new Error('desbloqueie o painel primeiro');
+  // confere o PIN atual decifrando o cofre salvo
+  try{
+    const salt0=shUnb64(localStorage.getItem(SH_SKEY));
+    const k0=await shDeriveKey(oldPin,salt0);
+    const blob=JSON.parse(localStorage.getItem(SH_VKEY));
+    await crypto.subtle.decrypt({name:'AES-GCM',iv:shUnb64(blob.i)},k0,shUnb64(blob.d));
+  }catch(e){throw new Error('PIN atual incorreto')}
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  const key=await shDeriveKey(newPin,salt);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  window.SH_STATE.updatedAt=Date.now();
+  const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,shEnc.encode(JSON.stringify(window.SH_STATE)));
+  // grava salt e cofre juntos só depois de tudo pronto (se algo falhar acima, o PIN antigo continua valendo)
+  localStorage.setItem(SH_SKEY,shB64(salt));
+  localStorage.setItem(SH_VKEY,JSON.stringify({i:shB64(iv),d:shB64(ct)}));
+  SH_KEY=key;
+  try{localStorage.removeItem('radar_enc')}catch(e){} // cópia órfã criada pelo botão antigo
+  if(typeof gSyncNow==='function')gSyncNow();
 };
 const shId=id=>document.getElementById(id);
 const shIsSetup=()=>!localStorage.getItem(SH_VKEY);
@@ -1540,6 +1638,9 @@ async function gSyncNowReal(){
     if(!loc)throw new Error('nada salvo localmente ainda');
     // v3.2: o salt vai junto — sem ele, outro aparelho ou a aba privada não consegue derivar a chave do PIN
     const lb=JSON.parse(loc);
+    // v4.2: carimbo e salt lidos ANTES dos awaits — ao bloquear com envio pendente, SH_STATE vira null
+    // no meio do caminho e o arquivo subia com u:0 (estragava a detecção de conflito entre aparelhos)
+    const uLocal=(window.SH_STATE&&window.SH_STATE.updatedAt)||0, saltLocal=localStorage.getItem(SH_SKEY);
     if(!gChecked){
       const ex=await gFindFile(token);
       if(ex){
@@ -1549,7 +1650,7 @@ async function gSyncNowReal(){
       }
       gChecked=true;
     }
-    const raw=JSON.stringify({v:2,s:localStorage.getItem(SH_SKEY),i:lb.i,d:lb.d,u:(window.SH_STATE&&window.SH_STATE.updatedAt)||0,t:Date.now()});
+    const raw=JSON.stringify({v:2,s:saltLocal,i:lb.i,d:lb.d,u:uLocal,t:Date.now()});
     if(!gFileId){const ex=await gFindFile(token);gFileId=ex&&ex.id}
     let res;
     try{res=await gUpload(token,gFileId,raw)}
@@ -1926,15 +2027,10 @@ $('addTk').addEventListener('input',()=>{
   ACT_T=setTimeout(async()=>{
     ACT_LAST=q;
     try{
-      const tok=(STATE&&STATE.tok)||DEFAULT_TOKEN;
-      if(!tok)return;
-      const r=await fetch('https://brapi.dev/api/available?search='+encodeURIComponent(q)+'&token='+encodeURIComponent(tok));
-      if(!r.ok)return;
-      const j=await r.json();
-      const st=(j.stocks||[]).slice(0,12);
-      $('tkList').innerHTML=st.map(s=>'<option value="'+s+'">').join('');
+      const st=(await window.RB.available(q,(STATE&&STATE.tok)||DEFAULT_TOKEN)).slice(0,12);
+      $('tkList').innerHTML=st.map(s=>'<option value="'+rbEsc(s)+'">').join('');
     }catch(_){/* autocomplete é conforto, não requisito — falha em silêncio */}
-  },350);
+  },600);
 });
 
 function fillTune(){
@@ -2052,7 +2148,7 @@ function seedEvents(){
   return mudou;
 }
 
-function hojeStr(){return new Date().toISOString().slice(0,10)}
+function hojeStr(){return rbHoje()} // v4.2: data local, não UTC
 function diasAte(d){ // dias corridos ate a data (0=hoje, negativo=passado)
   const a=new Date(hojeStr()+'T00:00:00Z'), b=new Date(d+'T00:00:00Z');
   return Math.round((b-a)/86400000);
@@ -2081,7 +2177,7 @@ function renderEventsBar(){
   if(!rows.length){bar.className='evtbar';bar.innerHTML='';return}
   bar.className='evtbar on';
   bar.innerHTML='<b>📅 Agenda da semana</b><br>'+rows.map(r=>
-    '<b>'+r.tk+'</b> · '+fmtDia(r.d)+' — '+r.txt+' <span class="'+(r.n===0?'hoje-t':'')+'" style="white-space:nowrap">('+rotDias(r.n)+')</span>'
+    '<b>'+rbEsc(r.tk)+'</b> · '+fmtDia(r.d)+' — '+rbEsc(r.txt)+' <span class="'+(r.n===0?'hoje-t':'')+'" style="white-space:nowrap">('+rotDias(r.n)+')</span>'
   ).join('<br>');
 }
 
@@ -2161,7 +2257,9 @@ $('addBtn').onclick=async()=>{
     await saveVault();
     $('addTk').value='';hideErr();render();
   }catch(e){
-    if(e.message===NET_BLOCK_MSG){
+    if(e.code==='LIMIT'){
+      showErr('<b>Não deu para verificar '+tk+' agora:</b> '+rbEsc(e.message)+'. Tente de novo depois desse horário.');
+    }else if(e.message===NET_BLOCK_MSG){
       showErr('<b>O navegador bloqueou a chamada à brapi.</b> Isso acontece quando o painel roda dentro de uma pré-visualização (ex.: preview do Claude), que não permite chamadas externas.<br><b>Solução:</b> baixe este arquivo HTML e abra direto no navegador (Chrome, Safari, Edge). Suas configurações e histórico ficam no navegador em que você usar.');
     }else{
       showErr('Não encontrei <b>'+tk+'</b> na brapi ('+e.message+'). Confira o código ou se o plano gratuito cobre esse ativo.');
@@ -2199,7 +2297,7 @@ function compact(q,prev){
 }
 function snapshot(tk,ind){
   const s=buyScore(ind);
-  const today=new Date().toISOString().slice(0,10);
+  const today=rbHoje();
   if(!STATE.history[tk])STATE.history[tk]=[];
   const h=STATE.history[tk];
   const entry={d:today,px:ind.px,rsi:ind.rsi==null?null:+ind.rsi.toFixed(1),sc:s.total,lb:scoreLabel(s.total).txt};
@@ -2215,7 +2313,11 @@ async function loadIbov(){
     renderIbov();
     await saveVault();
   }catch(e){
-    document.getElementById('c_ibovHead').innerHTML = '<span class="lab" style="color:var(--red)">Ibovespa indisponível — '+e.message+'</span>';
+    // v4.2: com dados salvos, mantém o card e só avisa que é a última leitura
+    if(STATE.ibov&&STATE.ibov.series&&STATE.ibov.series.length>1){
+      renderIbov();
+      document.getElementById('c_ibovHead').insertAdjacentHTML('beforeend','<span class="lab" style="color:var(--amber)">última leitura salva — '+rbEsc(e.code==='LIMIT'?'limite do plano brapi':e.message)+'</span>');
+    }else document.getElementById('c_ibovHead').innerHTML = '<span class="lab" style="color:var(--red)">Ibovespa indisponível — '+rbEsc(e.message)+'</span>';
   }
 }
 function renderIbov(){
@@ -2260,7 +2362,7 @@ function renderIbov(){
   document.getElementById('c_ibovHead').innerHTML =
     '<span class="pts">'+fmtPts(pts)+' pts</span>'
     +'<span class="chg '+cls+'">'+arrow+' '+fmtPct(chg)+' hoje</span>'
-    +'<span class="lab">'+d.name+' · fechamento ' + new Date(d.at).toLocaleDateString('pt-BR')+'</span>';
+    +'<span class="lab">'+rbEsc(d.name)+' · fechamento ' + new Date(d.at).toLocaleDateString('pt-BR')+'</span>';
 
   document.getElementById('c_ibovKpis').innerHTML =
     '<div class="kv"><b class="'+((d5||0)>=0?'up':'down')+'">'+fmtPct(d5)+'</b><span>últimos 5 pregões</span></div>'
@@ -2317,6 +2419,7 @@ async function refreshAll(){
   const btn=$('refreshBtn');
   btn.disabled=true;btn.textContent='Atualizando…';
   const fails=[], avisos=[];
+  let limite=null;
   try{
     // Ibovespa e câmbio sempre são atualizados, mesmo sem tickers na vigília
     loadFx();
@@ -2324,12 +2427,24 @@ async function refreshAll(){
     const tks=STATE.tickers.slice();
     for(let i=0;i<tks.length;i++){
       const tk=tks[i];
+      // v4.2: limite do plano atingido = para aqui (antes cada ativo restante batia de novo no 429)
+      if(window.RB.limited()){limite=window.RB.limitMsg();break}
       btn.textContent='Atualizando '+(i+1)+'/'+tks.length+' · '+tk+'…';
       try{
         const q=await brapiQuote(tk);
         STATE.cache[tk]=compact(q,STATE.cache[tk]);
         snapshot(tk,STATE.cache[tk]);
-      }catch(e){fails.push(tk+' ('+e.message+')')}
+      }catch(e){
+        if(e.code==='LIMIT'){limite=e.message;break}
+        fails.push(tk+' ('+e.message+')');
+      }
+    }
+    STATE.lastRefresh=Date.now();
+    if(limite){
+      const salvos=tks.filter(t=>STATE.cache[t]&&STATE.cache[t].at);
+      avisos.push('<b>Limite do plano brapi atingido</b> — '+rbEsc(limite.replace(/^HTTP 429 — /,''))+'. '
+        +'Parei de consultar para não gastar mais a cota. '+(salvos.length?'Os '+salvos.length+' ativos abaixo mostram a última cotação salva (veja a data no card). ':'')
+        +'A cota do plano grátis renova na data do seu ciclo, que aparece em <a href="https://brapi.dev/dashboard" target="_blank" rel="noopener">brapi.dev/dashboard</a>.');
     }
     try{notifyTargets()}catch(e){console.error('notifyTargets',e)}
     try{await saveVault()}
@@ -2346,7 +2461,8 @@ async function refreshAll(){
         ?'<b>O ambiente atual bloqueia chamadas externas.</b> Baixe o arquivo e abra direto no navegador (Chrome/Safari/Edge) para as cotações carregarem.'
         :'Pode ser limite diário do plano grátis ou token inválido — confira nas Configurações. Os últimos dados salvos continuam exibidos.'));
       $('stamp').textContent='atualização parcial — alguns dados podem estar antigos';
-    }else if(!avisos.length)stampOk();
+    }else if(limite)$('stamp').textContent='cotações pausadas pelo limite do plano — exibindo a última cotação salva de cada ativo';
+    else if(!avisos.length)stampOk();
   }catch(e){
     console.error('refreshAll',e);
     avisos.push('<b>Erro inesperado na atualização:</b> '+e.message);
@@ -2370,6 +2486,12 @@ function hideErr(){$('errBox').style.display='none'}
 
 // ---------------- render ----------------
 const fmtR=v=>v==null?'—':'R$ '+v.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+// v4.2: avisa quando o card mostra uma cotação salva com mais de 1 h (ex.: limite do plano atingido)
+function cotVelha(ind){
+  const t=ind&&ind.at?Date.parse(ind.at):NaN;
+  if(!isFinite(t)||Date.now()-t<60*60*1000)return '';
+  return new Date(t).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+}
 function render(){
   const list=$('list');$('list').innerHTML='';
   $('emptyMsg').style.display=STATE.tickers.length?'none':'block';
@@ -2418,7 +2540,7 @@ function render(){
       '<div class="asset-head">'
       +'<span class="tk">'+tk+'</span>'
       +'<span class="px">'+fmtR(ind.px)+'</span>'+chgTxt
-      +'<span class="nm">'+ind.name+'</span>'
+      +'<span class="nm">'+rbEsc(ind.name)+(cotVelha(ind)?' · <b style="color:var(--amber)">cotação de '+cotVelha(ind)+'</b>':'')+'</span>'
       +evtBadge
       +lowBadge
       +tgtBadge
@@ -2469,7 +2591,7 @@ function render(){
         const li=evs.map(e=>'<div class="evt-row'+(e.n<0?' past':'')+'">'
           +'<span class="ed">'+fmtDia(e.d)+'</span>'
           +'<span class="edd '+(e.n===0?'hoje-t':'')+'">'+rotDias(e.n)+'</span>'
-          +'<span class="et">'+e.txt+'</span>'
+          +'<span class="et">'+rbEsc(e.txt)+'</span>'
           +'<button class="mini ghost" data-evedit="'+tk+':'+e.ix+'" title="editar este evento (data e texto)" aria-label="editar evento">✎</button>'
           +'<button class="mini ghost" data-evdel="'+tk+':'+e.ix+'" title="remover este evento da agenda" aria-label="remover evento">✕</button></div>').join('');
         return (li||'<div class="empty">Sem eventos — adicione balanços, relatórios de produção, datas-com de dividendos…</div>')
@@ -2854,7 +2976,11 @@ window.__compra={
     $('cTok').value=STATE.tok||DEFAULT_TOKEN;
     fillTune();
     $('cMargin').value=String(STATE.margin!=null?STATE.margin:15).replace('.',',');
-    render();renderIbov();refreshAll();
+    render();renderIbov();
+    // v4.2: não reconsulta tudo a cada desbloqueio (o bloqueio automático acontece a cada 10 min em segundo plano);
+    // com menos de 30 min da última atualização, usa o que está salvo. "Atualizar cotações" força sempre.
+    if(!STATE.lastRefresh||Date.now()-STATE.lastRefresh>30*60*1000)refreshAll();
+    else{loadFx();$('stamp').textContent='última atualização às '+new Date(STATE.lastRefresh).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+' · toque em Atualizar cotações para buscar de novo'}
   },
   exportConfig:function(){
     if(!STATE)throw new Error('Desbloqueie o painel antes de exportar.');
@@ -2951,7 +3077,7 @@ function seedEvents(){
   }
   return mudou;
 }
-function hojeStr(){return new Date().toISOString().slice(0,10)}
+function hojeStr(){return rbHoje()} // v4.2: data local, não UTC
 function diasAte(d){
   const a=new Date(hojeStr()+'T00:00:00Z'), b=new Date(d+'T00:00:00Z');
   return Math.round((b-a)/86400000);
@@ -2973,7 +3099,7 @@ function renderAgenda(){
   const prox=evs.filter(e=>e.n>=0&&e.n<=7);
   if(prox.length){
     wk.className='evt-week on'+(prox.some(e=>e.n===0)?' today':'');
-    wk.innerHTML='<b>📅 Próximos 7 dias</b><br>'+prox.map(e=>fmtDia(e.d)+' — '+(e.tk?('['+e.tk+'] '):'')+e.txt+' <span class="'+(e.n===0?'hj':'')+'" style="white-space:nowrap">('+rotDias(e.n)+')</span>').join('<br>');
+    wk.innerHTML='<b>📅 Próximos 7 dias</b><br>'+prox.map(e=>fmtDia(e.d)+' — '+(e.tk?('['+rbEsc(e.tk)+'] '):'')+rbEsc(e.txt)+' <span class="'+(e.n===0?'hj':'')+'" style="white-space:nowrap">('+rotDias(e.n)+')</span>').join('<br>');
   }else{wk.className='evt-week';wk.innerHTML=''}
   // lista completa
   ls.innerHTML=evs.length?evs.map(e=>
@@ -3040,7 +3166,14 @@ async function importAgenda(txt){
   await saveCfg();renderAgenda();
   msg.textContent='Importados '+add+' evento(s)'+(del?' · '+del+' removido(s)':'')+(dup?' · '+dup+' já existiam':'')+(skip?' · '+skip+' sem ticker ignorados':'')+'.';
 }
-function collectCfg(){lerFormEmailCfg();return{qty:cQty.value,avg:cAvg.value,tgt:cTgt.value,stp:cStp.value,tok:cTok.value.trim(),pare:pareText.value,pareAt:read('pareAt',''),evts:EVENTS,positions:POSITIONS,positionsSeeded:true,sales:SALES,salesSeeded:true,foreign:FOREIGN,fhTok:(document.getElementById('fhTok')?document.getElementById('fhTok').value.trim():''),emailCfg:EMAIL_CFG,alertsSent:ALERTS_SENT,cmpCfg:CMP_CFG}}
+function collectCfg(){lerFormEmailCfg();return{qty:cQty.value,avg:cAvg.value,tgt:cTgt.value,stp:cStp.value,tok:cTok.value.trim(),pare:pareText.value,pareAt:read('pareAt',''),evts:EVENTS,positions:POSITIONS,positionsSeeded:true,sales:SALES,salesSeeded:true,foreign:FOREIGN,fhTok:(document.getElementById('fhTok')?document.getElementById('fhTok').value.trim():''),emailCfg:EMAIL_CFG,alertsSent:ALERTS_SENT,cmpCfg:CMP_CFG,lastQuotes:lastQuotesOut(),lastBrapiAt:LAST_BRAPI_AT}}
+// v4.2: últimas cotações das posições vão para o cofre (antes ficavam só na memória e sumiam a cada abertura)
+let LAST_BRAPI_AT=0;
+function lastQuotesOut(){
+  const o={};
+  for(const tk in POS_CACHE){const c=POS_CACHE[tk];if(c&&c.px!=null)o[tk]={px:c.px,chg:c.chg!=null?c.chg:null,at:c.at||null}}
+  return o;
+}
 function applyCfg(o){cQty.value=o.qty;cAvg.value=o.avg;cTgt.value=o.tgt;cStp.value=o.stp;cTok.value=o.tok;pareText.value=o.pare||'';renderParecer(o.pare||'',o.pareAt||'');
   EVENTS=Array.isArray(o.evts)?o.evts:[];
   let precisaSalvar=seedEvents();
@@ -3063,6 +3196,11 @@ function applyCfg(o){cQty.value=o.qty;cAvg.value=o.avg;cTgt.value=o.tgt;cStp.val
   EMAIL_CFG=Object.assign({ativo:false,destino:'',serviceId:'',templateId:'',publicKey:'',quedaAtiva:false,quedaPct:3,metaAtiva:false,alertasCustom:[]}, o.emailCfg||{});
   ALERTS_SENT=o.alertsSent&&typeof o.alertsSent==='object'?o.alertsSent:{};
   CMP_CFG=Object.assign({lca:90,cdb:100,cust:0.20,ir:true},o.cmpCfg||{});cmpFillForm();
+  LAST_BRAPI_AT=+o.lastBrapiAt||0;
+  if(o.lastQuotes&&typeof o.lastQuotes==='object')for(const tk in o.lastQuotes){
+    const q=o.lastQuotes[tk];
+    if(q&&q.px!=null&&!(POS_CACHE[tk]&&POS_CACHE[tk].px!=null))POS_CACHE[tk]={px:+q.px,chg:q.chg,at:q.at||null};
+  }
   preencherFormEmailCfg();
   // semente única: venda parcial de PETR4 em 31/07/2026 (33 @ R$ 43,23). Só baixa a posição se ainda estiver em 300.
   if(!o.salesSeeded){
@@ -3088,11 +3226,21 @@ function loadCfg(){
 async function saveCfg(){ if(!window.SH_STATE)return; window.SH_STATE.venda=collectCfg(); await window.shPersist(); if(typeof refreshPinStatus==='function')refreshPinStatus(); }
 function refreshPinStatus(){
   if(!cryptoOK){pinStatus.textContent='Este navegador não suporta criptografia local (Web Crypto). Dados ficam sem cifra.';return}
-  pinStatus.textContent=hasEnc()?'✓ Proteção ativa: dados cifrados com AES-256. Todo acesso exige PIN. Não há recuperação — quem esquece o PIN, apaga e recomeça.':'Cofre ainda não criado — defina o PIN na tela inicial.';
+  // v4.2: confere o cofre unificado (antes olhava a chave antiga radar_enc e dizia "cofre não criado")
+  let ok=false;try{ok=!!localStorage.getItem('u_vault')}catch(e){}
+  pinStatus.textContent=ok?'✓ Proteção ativa: dados cifrados com AES-256. Todo acesso exige PIN. Não há recuperação — quem esquece o PIN, apaga e recomeça.':'Cofre ainda não criado — defina o PIN na tela inicial.';
 }
 
 // ---------- utilidades ----------
 let LAST_IBOV=null;
+// v4.2: sem consultar a brapi, desenha o card do Ibovespa com o BOVA11 que a aba Compra guardou no cofre
+function ibovDaCompra(){
+  try{
+    const C=window.__compra.getState(),d=C&&C.ibov;
+    if(!d||!d.series||d.series.length<2)return;
+    renderIbovCard({regularMarketPrice:d.px,regularMarketChangePercent:d.chg,historicalDataPrice:d.series.map(p=>({date:p.t,close:p.c}))});
+  }catch(e){}
+}
 function renderIbovCard(q){
   LAST_IBOV=q;
   const head=document.getElementById('ibovHead');
@@ -3186,7 +3334,7 @@ function renderMacro(m){
   if(m.ptax)set('mPtax','R$ '+m.ptax.v.toFixed(4),m.ptax.d);else set('mPtax','indisponível','');
   if(m.selic&&m.ipca){
     const jr=((1+m.selic.v/100)/(1+m.ipca.v/100)-1)*100;
-    mJuroReal.textContent='Juro real ex-post (Selic vs IPCA 12m): '+jr.toFixed(2)+'% a.a. — este é o "custo de oportunidade" que a PETR4 precisa bater.';
+    mJuroReal.textContent='Juro real ex-post (Selic vs IPCA 12m): '+jr.toFixed(2)+'% a.a. — este é o "custo de oportunidade" que suas ações precisam bater.';
   }
   document.getElementById('macroKpis').classList.remove('skeleton');
 }
@@ -3223,7 +3371,7 @@ async function posQuote(sym){
   const tok=cTok.value.trim()||DEFAULT_TOKEN;
   const q=await window.RB.quote(sym,tok);
   if(!q||q.regularMarketPrice==null)throw new Error('sem cotação');
-  return{px:q.regularMarketPrice,chg:q.regularMarketChangePercent!=null?q.regularMarketChangePercent:null};
+  return{px:q.regularMarketPrice,chg:q.regularMarketChangePercent!=null?q.regularMarketChangePercent:null,at:Date.now()};
 }
 // v3.2.2: o cadastro aceitava qualquer código de 4 a 8 caracteres ("PETR", sem o número) e a posição
 // ficava sem cotação para sempre. Agora o código é conferido ao salvar e o card oferece o conserto.
@@ -3238,17 +3386,12 @@ function tkSugPadrao(raiz){return raiz.length===4?[3,4,11].map(n=>raiz+n):[]}
 const TK_SUG={},TK_SUG_RUN={};
 async function tkBuscarSug(raiz){
   if(TK_SUG[raiz])return TK_SUG[raiz];
-  let l=[],respondeu=false;
+  let l=[];
   try{
-    const tok=cTok.value.trim()||DEFAULT_TOKEN;
-    const r=await fetchTimeout('https://brapi.dev/api/available?search='+encodeURIComponent(raiz)+(tok?'&token='+encodeURIComponent(tok):''),8000);
-    if(r.ok){
-      const j=await Promise.race([r.json(),new Promise((_,rej)=>setTimeout(()=>rej(new Error('lento')),8000))]);
-      l=(j.stocks||[]).filter(s=>typeof s==='string'&&s.startsWith(raiz)&&tkFormatoB3(s));
-      respondeu=true;
-    }
+    // v4.2: mesma busca do autocomplete (com cache e respeitando o limite do plano)
+    l=(await window.RB.available(raiz,cTok.value.trim()||DEFAULT_TOKEN)).filter(s=>s.startsWith(raiz)&&tkFormatoB3(s));
   }catch(_){}
-  if(!respondeu)return tkSugPadrao(raiz); // busca fora do ar: não guarda, tenta de novo na próxima vez
+  if(!l.length)return tkSugPadrao(raiz); // busca fora do ar ou sem resultado: não guarda, tenta de novo na próxima vez
   const num=s=>parseInt(s.slice(4),10);
   return TK_SUG[raiz]=[...new Set(l)].sort((a,b)=>num(a)-num(b)||(a<b?-1:1)).slice(0,6);
 }
@@ -3332,17 +3475,42 @@ document.addEventListener('click',e=>{
 async function updatePositions(){
   if(!Array.isArray(POSITIONS)||!POSITIONS.length)return;
   let novasTentativas=3; // falha passageira: repete pouco, para não segurar a fila da brapi se a rede caiu
+  let limite=null, mudou=false;
+  // v4.2: em falha, mantém a última cotação conhecida (marcada como antiga) em vez de virar "indisp."
+  const falhou=tk=>{const o=POS_CACHE[tk];POS_CACHE[tk]=(o&&o.px!=null)?Object.assign({},o,{err:true,notFound:false}):(cotDaCompra(tk)||{err:true})};
   for(const p of POSITIONS.slice()){
+    if(limite||window.RB.limited()){limite=limite||window.RB.limitMsg();falhou(p.tk);continue}
     for(;;){
-      try{POS_CACHE[p.tk]=await posQuote(p.tk);break}
+      try{POS_CACHE[p.tk]=await posQuote(p.tk);mudou=true;break}
       catch(e){
         if(e.code==='NOTFOUND'){POS_CACHE[p.tk]={err:true,notFound:true};break}
-        if(novasTentativas-->0){await new Promise(r=>setTimeout(r,1500));continue}
-        POS_CACHE[p.tk]=POS_CACHE[p.tk]||{err:true};break;
+        if(e.code==='LIMIT'){limite=e.message;falhou(p.tk);break}           // v4.2: 429 não se repete
+        if(e.code!=='AUTH'&&novasTentativas-->0){await new Promise(r=>setTimeout(r,1500));continue}
+        falhou(p.tk);break;
       }
     }
   }
+  if(limite)avisoLimiteVenda(limite);
   renderPositions();
+  if(mudou)saveCfg().catch(()=>{}); // guarda as cotações novas no cofre para a próxima abertura
+}
+// se a posição também está na vigília de Compra, aproveita a cotação salva por lá
+function cotDaCompra(tk){
+  try{
+    const C=window.__compra.getState(),ind=C&&C.cache&&C.cache[tk];
+    if(ind&&ind.px!=null)return{px:ind.px,chg:ind.chg,at:Date.parse(ind.at)||null,err:true};
+  }catch(e){}
+  return null;
+}
+function avisoLimiteVenda(msg){
+  errBox.style.display='block';errBox.style.background='';errBox.style.borderColor='';
+  errBox.innerHTML=ERRCLOSE+'<b>Limite do plano brapi atingido</b> — '+rbEsc(String(msg).replace(/^HTTP 429 — /,''))
+    +'. As posições mostram a <b>última cotação salva</b> (a data aparece no card). A cota do plano grátis renova na data do seu ciclo, em <a href="https://brapi.dev/dashboard" target="_blank" rel="noopener">brapi.dev/dashboard</a>.';
+}
+// "cotação de 28/11 16:40" quando o preço exibido tem mais de 1 h; '' quando está fresco
+function cotQuando(c){
+  if(!c||c.px==null||!c.at||Date.now()-c.at<60*60*1000)return '';
+  return new Date(c.at).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
 }
 function posBlock(p,i){
   const c=POS_CACHE[p.tk]||{};
@@ -3365,7 +3533,7 @@ function posBlock(p,i){
   let flags='';
   if(hitTgt)flags+='<span class="s" style="color:var(--grn);font-weight:700;margin-left:6px">🎯 NO ALVO '+fmt(tgt)+'</span>';
   if(hitStop)flags+='<span class="s" style="color:var(--red);font-weight:700;margin-left:6px">⚠ ABAIXO DO STOP '+fmt(stp)+'</span>';
-  const hoje=new Date().toISOString().slice(0,10);
+  const hoje=rbHoje();
   if(p.dt&&p.dt===hoje)flags+='<span class="s" style="color:var(--ylw);font-weight:700;margin-left:6px">☀ COMPRADO HOJE — vender agora é day trade</span>';
   const dtLinha=p.dt
     ?'<div class="s nt" style="margin:-6px 0 10px">comprada em '+fmtD(p.dt)+' · '+tempoDecorrido(p.dt)+'</div>'
@@ -3379,8 +3547,8 @@ function posBlock(p,i){
       +'<button class="mini" data-pdel="'+i+'" title="remover esta posição do radar">✕</button></span></div>'
     +dtLinha+tkAvisoHtml(p,i)
     +'<div class="grid">'
-      +'<div class="kpi"><div class="l">Preço atual</div><div class="v">'+(px!=null?fmt(px):(c.err?'indisp.':'—'))+'</div><div class="s '+dayCls+'">'+(day!=null?pct(day)+' hoje':'variação do dia')+'</div></div>'
-      +'<div class="kpi"><div class="l">Valor da posição</div><div class="v">'+(val!=null?fmt(val):'—')+'</div><div class="s nt">'+p.qty+' ações · PM '+fmt(p.pm)+'</div></div>'
+      +'<div class="kpi"><div class="l">Preço atual</div><div class="v">'+(px!=null?fmt(px):(c.err?'indisp.':'—'))+'</div>'+(cotQuando(c)?'<div class="s wr">cotação de '+cotQuando(c)+'</div>':'<div class="s '+dayCls+'">'+(day!=null?pct(day)+' hoje':'variação do dia')+'</div>')+'</div>'
+      +'<div class="kpi"><div class="l">Valor da posição</div><div class="v">'+(val!=null?fmt(val):'—')+'</div><div class="s nt">'+p.qty+' ações · PM '+fmt(p.pm)+(val==null?' · investido '+fmt(invested):'')+'</div></div>'
       +'<div class="kpi"><div class="l">Resultado (R$)</div><div class="v '+pnlCls+'">'+(pnl!=null?((pnl>=0?'+':'−')+fmt(Math.abs(pnl))):'—')+'</div><div class="s '+pnlCls+'">'+(pnlPct!=null?pct(pnlPct)+' vs. preço médio':'vs. preço médio')+'</div></div>'
       +'<div class="kpi"><div class="l">Distância da meta</div><div class="v '+tgtCls+'">'+(dtg!=null?pct(dtg):'—')+'</div><div class="s nt">'+(tgt>0?'meta '+fmt(tgt)+'/ação ('+(tgtPct>=0?'+':'')+tgtPct.toFixed(1)+'% sobre os '+fmt(invested)+' investidos)':'defina a meta ao editar')+'</div></div>'
       +(tgt>0?'<div class="kpi"><div class="l">Se vender na meta</div><div class="v up">'+fmt(tgtTotal)+'</div><div class="s up">lucro de +'+fmt(tgtProfit)+'</div></div>':'')
@@ -3410,7 +3578,7 @@ function tempoDecorrido(dStr){
 function salesTotal(){ return (SALES||[]).reduce((s,v)=>s+((Number(v.px)-Number(v.pm))*Number(v.qty)),0); }
 function totalVendidoNoMes(mesRef){ return (SALES||[]).filter(s=>s.d&&s.d.slice(0,7)===mesRef).reduce((acc,s)=>acc+Number(s.qty)*Number(s.px),0); }
 function gaugeIsencaoMensal(){
-  const mesAtual=new Date().toISOString().slice(0,7);
+  const mesAtual=rbHoje().slice(0,7);
   const totalMes=totalVendidoNoMes(mesAtual);
   const pctIsencao=Math.min(100,(totalMes/20000)*100);
   const cor=totalMes>=19000?'var(--red)':(totalMes>=15000?'var(--ylw)':'var(--grn)');
@@ -3459,10 +3627,10 @@ function renderSummary(){
   const box=document.getElementById('posSummary'); if(!box)return;
   const GIRO=(Array.isArray(POSITIONS)?POSITIONS:[]).filter(p=>!p.lp);
   if(!GIRO.length){box.innerHTML='';return}
-  let inv=0, val=0, temTudo=true;
+  let inv=0, val=0, temTudo=true, velha=false;
   GIRO.forEach(p=>{
     inv += Number(p.pm)*Number(p.qty);
-    const c=POS_CACHE[p.tk];
+    const c=POS_CACHE[p.tk];if(cotQuando(c))velha=true;
     if(c&&c.px!=null) val += c.px*Number(p.qty); else temTudo=false;
   });
   const naoReal = temTudo ? (val-inv) : null;
@@ -3472,7 +3640,7 @@ function renderSummary(){
   const sig=v=>(v>=0?'+':'−')+fmt(Math.abs(v));
   box.innerHTML='<div class="grid" style="margin-bottom:12px">'
     +'<div class="kpi"><div class="l">Investido (em carteira)</div><div class="v">'+fmt(inv)+'</div><div class="s nt">'+GIRO.length+' posição(ões) · sem as de longo prazo</div></div>'
-    +'<div class="kpi"><div class="l">Valor atual</div><div class="v">'+(temTudo?fmt(val):'—')+'</div><div class="s nt">'+(temTudo?'cotações do dia':'aguardando cotações')+'</div></div>'
+    +'<div class="kpi"><div class="l">Valor atual</div><div class="v">'+(temTudo?fmt(val):'—')+'</div><div class="s nt">'+(!temTudo?'aguardando cotações':velha?'inclui cotação antiga (limite/erro)':'cotações do dia')+'</div></div>'
     +'<div class="kpi"><div class="l">Resultado não realizado</div><div class="v '+cls(naoReal)+'">'+(naoReal!=null?sig(naoReal):'—')+'</div><div class="s nt">posições em aberto</div></div>'
     +'<div class="kpi"><div class="l">Resultado consolidado</div><div class="v '+cls(tot)+'">'+(tot!=null?sig(tot):'—')+'</div><div class="s '+cls(real)+'">inclui '+sig(real)+' já realizado</div></div>'
     +'</div>';
@@ -3653,12 +3821,13 @@ function editPosition(i){
   const det=pTk.closest('details');if(det)det.open=true;
   setTimeout(()=>{pTk.scrollIntoView({behavior:'smooth',block:'center'});pTk.focus();},60);
 }
+// v4.2: só o BOVA11 (antes buscava também o histórico da PETR4 em toda atualização, mesmo sem posição nela,
+// e se a PETR4 falhasse o card do Ibovespa nem era consultado)
 async function fetchQuotes(){
-  const petr=await brapiQuote('PETR4');
-  let ibov=null;window.IBOV_ERR='';
-  try{ibov=await brapiQuote('BOVA11')}catch(e){window.IBOV_ERR=e.message||'falha'}
-  try{if(ibov)renderIbovCard(ibov)}catch(e){}
-  return{petr,ibov};
+  window.IBOV_ERR='';
+  const ibov=await brapiQuote('BOVA11');
+  try{renderIbovCard(ibov)}catch(e){}
+  return{ibov};
 }
 
 // ---------- coleta: noticias (Google News RSS via proxy CORS) ----------
@@ -3775,10 +3944,10 @@ function renderNews(items){
       const ptxt=p>0?'petróleo↑ tende a favorecer PETR4':'petróleo↓ tende a pesar na PETR4';
       pTag=' · <span style="color:'+pcol+'">'+ptxt+'</span>';
       const dotCol=p>0?'var(--grn)':'var(--red)';
-      return '<div class="sig"><span class="dot" style="background:'+dotCol+'"></span><div><div class="t"><a href="'+n.link+'" target="_blank" rel="noopener" style="color:var(--txt);text-decoration:none">'+n.title+'</a></div><div class="d">'+n.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'})+' '+n.date.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+(n.src?' · '+n.src:'')+' · <span style="color:'+col+'">mercado: '+tag+'</span>'+pTag+'</div></div></div>';
+      return '<div class="sig"><span class="dot" style="background:'+dotCol+'"></span><div><div class="t"><a href="'+rbEsc(rbUrl(n.link))+'" target="_blank" rel="noopener" style="color:var(--txt);text-decoration:none">'+rbEsc(n.title)+'</a></div><div class="d">'+n.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'})+' '+n.date.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+(n.src?' · '+rbEsc(n.src):'')+' · <span style="color:'+col+'">mercado: '+tag+'</span>'+pTag+'</div></div></div>';
     }
     const when=n.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'})+' '+n.date.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
-    return '<div class="sig"><span class="dot" style="background:'+col+'"></span><div><div class="t"><a href="'+n.link+'" target="_blank" rel="noopener" style="color:var(--txt);text-decoration:none">'+n.title+'</a></div><div class="d">'+when+(n.src?' · '+n.src:'')+' · <span style="color:'+col+'">'+tag+'</span></div></div></div>';
+    return '<div class="sig"><span class="dot" style="background:'+col+'"></span><div><div class="t"><a href="'+rbEsc(rbUrl(n.link))+'" target="_blank" rel="noopener" style="color:var(--txt);text-decoration:none">'+rbEsc(n.title)+'</a></div><div class="d">'+when+(n.src?' · '+rbEsc(n.src):'')+' · <span style="color:'+col+'">'+tag+'</span></div></div></div>';
   });
   newsList.innerHTML=rows.join('')||'<div class="sig"><div class="t">Sem manchetes no momento.</div></div>';
   const mood=total>=2?'favorável':total<=-2?'desfavorável':'misto / neutro';
@@ -4098,7 +4267,7 @@ function avaliarAlertas(cfg,posicoes,posCache,compraState,hoje,jaEnviados,cotaco
   const cot={}; // tk -> {px,chg}
   (posicoes||[]).forEach(p=>{const q=posCache[p.tk];if(q&&q.px!=null)cot[p.tk]=q});
   if(compraState&&compraState.cache)(compraState.tickers||[]).forEach(tk=>{
-    const q=compraState.cache[tk];if(q&&q.px!=null&&!cot[tk])cot[tk]=q});
+    const q=compraState.cache[tk];if(q&&q.px!=null&&!cot[tk]&&Date.now()-(Date.parse(q.at)||0)<2*3600*1000)cot[tk]=q});
   Object.keys(cotacoesExtra||{}).forEach(tk=>{if(!cot[tk]&&cotacoesExtra[tk]&&cotacoesExtra[tk].px!=null)cot[tk]=cotacoesExtra[tk]});
   const R=n=>'R$ '+Number(n).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
   if(cfg.quedaAtiva){
@@ -4133,7 +4302,10 @@ async function verificarAlertas(){
       if(conhecidos.has(a.tk)||extra[a.tk])continue;
       try{extra[a.tk]=await posQuote(a.tk)}catch(e){}
     }
-    const pend=avaliarAlertas(c,POSITIONS,POS_CACHE,compraState,hoje,ALERTS_SENT,extra);
+    // v4.2: e-mail só com cotação fresca (as salvas de dias anteriores podem estar no cache por causa do limite do plano)
+    const fresco={};
+    for(const tk in POS_CACHE){const q=POS_CACHE[tk];if(q&&q.px!=null&&!q.err&&q.at&&Date.now()-q.at<2*3600*1000)fresco[tk]=q}
+    const pend=avaliarAlertas(c,POSITIONS,fresco,compraState,hoje,ALERTS_SENT,extra);
     if(!pend.length)return;
     const assunto='Radar B3: '+pend.length+(pend.length===1?' alerta':' alertas');
     const msg=pend.map(p=>p.linha).join('\n')+'\n\n— Radar B3, '+new Date().toLocaleString('pt-BR');
@@ -4158,15 +4330,21 @@ $em('btnTestEmail').onclick=async()=>{
   st.textContent=res.ok?'✓ enviado — confira sua caixa de entrada (e o spam). Depois clique em "Salvar e atualizar".':'✕ '+res.motivo;
 };
 
-async function fetchData(){
+// v4.2: opts.soft = abertura do painel. Se a brapi foi consultada há menos de 30 min, mostra o que está salvo
+// e só atualiza o que é grátis (BC, câmbio, notícias). O botão "Atualizar cotações" sempre consulta.
+async function fetchData(opts){
+  const soft=!!(opts&&opts.soft===true);
+  const usarBrapi=!soft||!LAST_BRAPI_AT||Date.now()-LAST_BRAPI_AT>30*60*1000;
   loadFx();
   fetchForeign(false).catch(()=>{});
-  const posProm=updatePositions();
   errBox.style.display='none';
   errBox.style.background='';
   errBox.style.borderColor='';
   stamp.innerHTML='atualizando…';
-  const [q,m]=await Promise.allSettled([fetchQuotes(),fetchMacro()]);
+  if(usarBrapi)LAST_BRAPI_AT=Date.now();
+  const posProm=usarBrapi?updatePositions():Promise.resolve(renderPositions());
+  const [q,m]=await Promise.allSettled([usarBrapi?fetchQuotes():Promise.resolve(null),fetchMacro()]);
+  if(!usarBrapi&&!LAST_IBOV)ibovDaCompra();
   Promise.resolve(posProm).catch(()=>{}).then(()=>verificarAlertas()).catch(e=>console.warn('alertas:',e)); // espera as cotações da carteira chegarem
   fetchTesouro();
   updateNews();
@@ -4175,14 +4353,19 @@ async function fetchData(){
   else{mJuroReal.textContent='Séries do Banco Central indisponíveis no momento.'}
   lastFetch=Date.now();
   const t=new Date();
-  stamp.innerHTML='atualizado às <b>'+t.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+'</b> · '+t.toLocaleDateString('pt-BR')+' · próxima em 3h';
-  if(q.status==='rejected'){
+  stamp.innerHTML=usarBrapi
+    ?'atualizado às <b>'+t.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+'</b> · '+t.toLocaleDateString('pt-BR')+' · próxima em 3h'
+    :'cotações da última atualização (<b>'+new Date(LAST_BRAPI_AT).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+'</b>) · toque em Atualizar cotações para buscar de novo';
+  if(q.status==='rejected'&&q.reason&&q.reason.code==='LIMIT'){
+    avisoLimiteVenda(q.reason.message);
+    if(LAST_IBOV)try{renderIbovCard(LAST_IBOV)}catch(e){} else ibovDaCompra();
+  }else if(q.status==='rejected'){
     if(!(cTok.value.trim()||DEFAULT_TOKEN)){
       firstRunNotice();
       stamp.innerHTML='macro do BC ativa · cotações aguardando token';
     }else{
       errBox.style.display='block';
-      errBox.innerHTML=ERRCLOSE+'<b>Aviso ao buscar o Ibovespa.</b> As cotações das suas ações usam outra rota e podem ter atualizado normalmente. Motivo do aviso: '+q.reason.message+'.';
+      errBox.innerHTML=ERRCLOSE+'<b>Aviso ao buscar o Ibovespa.</b> As cotações das suas ações usam outra rota e podem ter atualizado normalmente. Motivo do aviso: '+rbEsc(q.reason.message)+'.';
     }
   }
 }
@@ -4209,7 +4392,7 @@ if(btnExportN8n)btnExportN8n.addEventListener('click',()=>{
 });
 
 // ---------- eventos ----------
-btnRefresh.addEventListener('click',fetchData);
+btnRefresh.addEventListener('click',()=>fetchData());
 btnNews.addEventListener('click',()=>{newsMood.textContent='carregando…';newsMood.className='v sm nt';updateNews(true)});
 let lastNewsItems=[];
 btnCopyNews.addEventListener('click',async()=>{
@@ -4253,18 +4436,15 @@ pTk.addEventListener('input',()=>{
   ACT_T=setTimeout(async()=>{
     ACT_LAST=q;
     try{
-      const tok=cTok.value.trim()||DEFAULT_TOKEN;
-      const r=await fetch('https://brapi.dev/api/available?search='+encodeURIComponent(q)+'&token='+encodeURIComponent(tok));
-      if(!r.ok)return;
-      const j=await r.json();
-      document.getElementById('tkList').innerHTML=(j.stocks||[]).slice(0,12).map(s=>'<option value="'+s+'">').join('');
+      const st=(await window.RB.available(q,cTok.value.trim()||DEFAULT_TOKEN)).slice(0,12);
+      document.getElementById('tkList').innerHTML=st.map(s=>'<option value="'+rbEsc(s)+'">').join('');
     }catch(_){}
-  },350);
+  },600);
 });
 document.getElementById('sAdd').onclick=async()=>{
   const tk=sTk.value.trim().toUpperCase();
   const qty=parseInt(sQty.value,10)||0, px=parseFloat(sPx.value)||0;
-  const d=sDt.value||new Date().toISOString().slice(0,10);
+  const d=sDt.value||rbHoje();
   if(!/^[A-Z0-9]{4,8}$/.test(tk)){alert('Ticker inválido — ex.: PETR4.');return}
   if(qty<=0||px<=0){alert('Quantidade e preço de venda precisam ser maiores que zero.');return}
   const p=POSITIONS.find(x=>x.tk===tk);
@@ -4388,12 +4568,19 @@ setInterval(()=>{if(sessionReady())fetchData()},REFRESH_MS);
 
 btnPinOn.addEventListener('click',async()=>{
   if(!cryptoOK){refreshPinStatus();return}
-  const pin=cPin.value.trim();
-  if(pin.length<4){pinStatus.textContent='O PIN precisa ter pelo menos 4 dígitos.';return}
-  sessionPin=pin;
-  await encWrite(pin,collectCfg());
-  wipeKeys();cPin.value='';
-  pinStatus.textContent='✓ PIN alterado. Use o novo PIN na próxima abertura.';
+  const old=cPinOld.value.trim(), pin=cPin.value.trim(), pin2=cPin2.value.trim();
+  if(!old){pinStatus.textContent='Informe o PIN atual.';return}
+  if(pin.length<4){pinStatus.textContent='O novo PIN precisa ter pelo menos 4 dígitos.';return}
+  if(pin!==pin2){pinStatus.textContent='Os dois campos do novo PIN não conferem.';return}
+  btnPinOn.disabled=true;pinStatus.textContent='trocando…';
+  try{
+    window.SH_STATE.venda=collectCfg();
+    await window.shChangePin(old,pin);
+    cPinOld.value='';cPin.value='';cPin2.value='';
+    pinStatus.textContent='✓ PIN alterado. Use o novo PIN na próxima abertura'
+      +(typeof gIsConnected==='function'&&gIsConnected()?' — inclusive nos outros aparelhos, depois que o Drive receber esta versão.':'.');
+  }catch(e){pinStatus.textContent='✕ '+e.message+' — nada foi alterado.'}
+  finally{btnPinOn.disabled=false}
 });
 let setupMode=false;
 btnUnlock.addEventListener('click',doUnlock);
@@ -4720,9 +4907,10 @@ function renderLP(){
   }
   const hoje=hojeLocal();
   const S=CMP_SERIES;
-  let inv=0,val=0,prov=0,tudo=true;
+  let inv=0,val=0,prov=0,tudo=true,velha=false;
   box.innerHTML=L.map(({p,i})=>{
     const c=POS_CACHE[p.tk]||{}, px=c.px!=null?c.px:null, qty=Number(p.qty), pm=Number(p.pm);
+    if(cotQuando(c))velha=true;
     const v0=qty*pm, pv=parseFloat(p.prov)||0, vAtual=px!=null?qty*px:null;
     inv+=v0;prov+=pv;if(vAtual!=null)val+=vAtual;else tudo=false;
     const res=vAtual!=null?vAtual-v0:null, tot=vAtual!=null?vAtual+pv-v0:null;
@@ -4741,8 +4929,8 @@ function renderLP(){
       +'<div class="s nt" style="margin:0 0 10px">'+(p.dt?'comprada em '+fmtD(p.dt)+' · '+tempoDecorrido(p.dt):'data da compra não informada (necessária para o comparativo)')+'</div>'
       +tkAvisoHtml(p,i)
       +'<div class="grid">'
-      +'<div class="kpi"><div class="l">Preço atual</div><div class="v">'+(px!=null?fmt(px):(c.err?'indisp.':'—'))+'</div><div class="s '+cls(c.chg)+'">'+(c.chg!=null?pct(c.chg)+' hoje':'variação do dia')+'</div></div>'
-      +'<div class="kpi"><div class="l">Valor da posição</div><div class="v">'+(vAtual!=null?fmt(vAtual):'—')+'</div><div class="s nt">'+qty+' ações · PM '+fmt(pm)+'</div></div>'
+      +'<div class="kpi"><div class="l">Preço atual</div><div class="v">'+(px!=null?fmt(px):(c.err?'indisp.':'—'))+'</div>'+(cotQuando(c)?'<div class="s wr">cotação de '+cotQuando(c)+'</div>':'<div class="s '+cls(c.chg)+'">'+(c.chg!=null?pct(c.chg)+' hoje':'variação do dia')+'</div>')+'</div>'
+      +'<div class="kpi"><div class="l">Valor da posição</div><div class="v">'+(vAtual!=null?fmt(vAtual):'—')+'</div><div class="s nt">'+qty+' ações · PM '+fmt(pm)+(vAtual==null?' · investido '+fmt(v0):'')+'</div></div>'
       +'<div class="kpi"><div class="l">Valorização</div><div class="v '+cls(res)+'">'+(res!=null?sgnFmt(res):'—')+'</div><div class="s '+cls(res)+'">'+(res!=null&&v0>0?pct(res/v0*100)+' sobre o PM':'')+'</div></div>'
       +'<div class="kpi"><div class="l">Proventos recebidos</div><div class="v">'+fmt(pv)+'</div><div class="s nt">'+(v0>0?(pv/v0*100).toFixed(2).replace('.',',')+'% sobre o investido':'')+'</div></div>'
       +'<div class="kpi"><div class="l">Retorno total</div><div class="v '+cls(tot)+'">'+(totPct!=null?pct(totPct):'—')+'</div><div class="s nt">'+(anual!=null?'≈ '+pct(anual)+' ao ano':'valorização + proventos')+'</div></div>'
@@ -4751,7 +4939,7 @@ function renderLP(){
   const res=tudo?val-inv:null;
   sum.innerHTML='<div class="grid" style="margin-bottom:12px">'
     +'<div class="kpi"><div class="l">Investido</div><div class="v">'+fmt(inv)+'</div><div class="s nt">'+L.length+' ativo(s)</div></div>'
-    +'<div class="kpi"><div class="l">Valor atual</div><div class="v">'+(tudo?fmt(val):'—')+'</div><div class="s nt">'+(tudo?'cotações do dia':'aguardando cotações')+'</div></div>'
+    +'<div class="kpi"><div class="l">Valor atual</div><div class="v">'+(tudo?fmt(val):'—')+'</div><div class="s nt">'+(!tudo?'aguardando cotações':velha?'inclui cotação antiga (limite/erro)':'cotações do dia')+'</div></div>'
     +'<div class="kpi"><div class="l">Valorização + proventos</div><div class="v '+(res==null?'nt':(res+prov>=0?'up':'dn'))+'">'+(res!=null?sgnFmt(res+prov):'—')+'</div><div class="s nt">inclui '+fmt(prov)+' de proventos</div></div>'
     +'</div>';
   box.querySelectorAll('[data-lpedit]').forEach(b=>b.onclick=()=>editPosition(+b.dataset.lpedit));
@@ -4794,7 +4982,7 @@ window.__venda={
   onUnlock:function(cfg){
     sessionPin='__unified__';
     if(cfg){applyCfg(cfg);} else {loadCfg(); saveCfg();}
-    fetchData(); // v2: fetchData já busca macro e notícias — antes eram buscadas 2x no desbloqueio
+    fetchData({soft:true}); // v4.2: abertura não reconsulta a brapi se a última consulta tem menos de 30 min
   },
   onLock:function(){ sessionPin=null; CMP_SERIES=null; V3_VIEW='venda'; },
   onView:function(v){ V3_VIEW=v; v3Refresh(); }
